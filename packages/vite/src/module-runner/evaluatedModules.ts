@@ -24,6 +24,17 @@ export class EvaluatedModuleNode {
   }
 }
 
+/** @internal */
+export function clearEvaluatedModuleNode(
+  node: EvaluatedModuleNode,
+  clearImporters = true,
+): void {
+  node.evaluated = false
+  node.meta = node.map = node.promise = node.exports = undefined
+  node.imports.clear()
+  if (clearImporters) node.importers.clear()
+}
+
 export class EvaluatedModules {
   public readonly idToModuleMap: Map<string, EvaluatedModuleNode> = new Map()
   public readonly fileToModulesMap: Map<string, Set<EvaluatedModuleNode>> =
@@ -88,31 +99,35 @@ export class EvaluatedModules {
 
   public invalidateModule(node: EvaluatedModuleNode): void {
     this.retainedSourceMaps.delete(node.id)
-    node.evaluated = false
-    node.meta = undefined
-    node.map = undefined
-    node.promise = undefined
-    node.exports = undefined
     // remove imports in case they are changed,
     // don't remove the importers because otherwise it will be empty after evaluation
     // this can create a bug when file was removed but it still triggers full-reload
     // we are fine with the bug for now because it's not a common case
-    node.imports.clear()
+    clearEvaluatedModuleNode(node, false)
   }
 
   public removeModule(
     node: EvaluatedModuleNode,
     options?: { retainSourceMap?: boolean },
   ): void {
-    if (options?.retainSourceMap) {
-      const map = this.getModuleSourceMapById(node.id)
-      if (map) this.retainedSourceMaps.set(node.id, map)
-    } else {
-      this.retainedSourceMaps.delete(node.id)
+    if (this.idToModuleMap.get(node.id) === node) {
+      if (options?.retainSourceMap) {
+        const map = this.getModuleSourceMapById(node.id)
+        if (map) this.retainedSourceMaps.set(node.id, map)
+      } else {
+        this.retainedSourceMaps.delete(node.id)
+      }
+      this.idToModuleMap.delete(node.id)
     }
-    this.fileToModulesMap.delete(node.file)
-    this.idToModuleMap.delete(node.id)
-    this.urlToIdModuleMap.delete(node.url)
+    const fileModules = this.fileToModulesMap.get(node.file)
+    if (fileModules) {
+      fileModules.delete(node)
+      if (fileModules.size === 0) this.fileToModulesMap.delete(node.file)
+    }
+    for (const [url, mod] of this.urlToIdModuleMap) {
+      if (mod === node) this.urlToIdModuleMap.delete(url)
+    }
+    clearEvaluatedModuleNode(node)
   }
 
   /**
@@ -141,6 +156,9 @@ export class EvaluatedModules {
   }
 
   public clear(): void {
+    for (const node of this.idToModuleMap.values()) {
+      clearEvaluatedModuleNode(node)
+    }
     this.idToModuleMap.clear()
     this.fileToModulesMap.clear()
     this.urlToIdModuleMap.clear()

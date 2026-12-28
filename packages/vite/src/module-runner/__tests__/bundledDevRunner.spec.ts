@@ -381,3 +381,91 @@ test('the runner releases the old sourcemap when a newer payload removes its fac
   expect(runner.evaluatedModules.getModuleSourceMapById(olderId)).toBeNull()
   expect(runner.evaluatedModules.getModuleSourceMapById(newerId)).toBeNull()
 })
+
+test('detaches payload EvaluatedModuleNode fields after evaluation while retaining its sourcemap until released', async () => {
+  const { runner, server } = createRunner({ hmr: false })
+  onTestFinished(() => runner.close())
+  const runtime = runner['rolldownDevRuntime']!
+  const evaluate = runner.evaluator.runInlinedModule.bind(runner.evaluator)
+  let capturedNode: any
+  let metaDefinedDuringRun = false
+  vi.spyOn(runner.evaluator, 'runInlinedModule').mockImplementation(
+    async (context, code, module) => {
+      capturedNode = module
+      metaDefinedDuringRun = module.meta !== undefined
+      return evaluate(context, code, module)
+    },
+  )
+
+  const map = JSON.stringify({
+    version: 3,
+    sources: ['lazy.ts'],
+    names: [],
+    mappings: 'AAAA',
+  })
+  const sourcemap = `//# sourceMappingURL=${genSourceMapUrl(map)}`
+  const nonce = (query: URLSearchParams) => Number(query.get('n'))
+  server.answerPatch = (query) =>
+    runtimeCode((runtime, nonce) => {
+      runtime.beginPayload(1, nonce).registerFactory('lazy.js', () => {})
+    }, nonce(query)) + `\n${sourcemap}`
+
+  await runtime.pullPatch(new Set())
+
+  expect(metaDefinedDuringRun).toBe(true)
+  expect(capturedNode).toBeDefined()
+  expect(capturedNode.evaluated).toBe(false)
+  expect(capturedNode.meta).toBeUndefined()
+  expect(capturedNode.map).toBeUndefined()
+  expect(capturedNode.promise).toBeUndefined()
+  expect(capturedNode.exports).toBeUndefined()
+  expect(capturedNode.imports.size).toBe(0)
+  expect(capturedNode.importers.size).toBe(0)
+  expect(runner.evaluatedModules.idToModuleMap.size).toBe(0)
+  expect(
+    runner.evaluatedModules.getModuleSourceMapById(capturedNode.id),
+  ).not.toBeNull()
+})
+
+test('detached payloads do not accumulate stale importer IDs on imported dependencies', async () => {
+  const { runner, server } = createRunner({ hmr: false })
+  files['ext.js'] = `__vite_ssr_exports__.ok = true;`
+  onTestFinished(() => {
+    delete files['ext.js']
+    return runner.close()
+  })
+  const runtime = runner['rolldownDevRuntime']!
+
+  const nonce = (query: URLSearchParams) => Number(query.get('n'))
+  server.answerPatch = (query) =>
+    `await __vite_ssr_import__('/ext.js');\n` +
+    runtimeCode((runtime, nonce) => {
+      runtime.beginPayload(1, nonce)
+    }, nonce(query))
+
+  await runtime.pullPatch(new Set())
+  await runtime.pullPatch(new Set())
+
+  const extNode = runner.evaluatedModules.getModuleByUrl('/ext.js')!
+  expect(extNode).toBeDefined()
+  expect(extNode.importers.size).toBe(0)
+})
+
+test('bundled import returns runtime exports even if clearCache runs mid-evaluation', async () => {
+  const { runner } = createRunner()
+  onTestFinished(() => runner.close())
+  const evaluate = runner.evaluator.runInlinedModule.bind(runner.evaluator)
+  let entryNode: any
+  vi.spyOn(runner.evaluator, 'runInlinedModule').mockImplementation(
+    async (context, code, module) => {
+      entryNode = module
+      const res = await evaluate(context, code, module)
+      runner.clearCache()
+      return res
+    },
+  )
+
+  const mod = await runner.import('/main.js')
+  expect(mod.value).toBe('old')
+  expect(entryNode.exports).toBeUndefined()
+})

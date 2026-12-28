@@ -26,7 +26,7 @@ import {
 import { createDefaultImportMeta } from './createImportMeta'
 import { ESModulesEvaluator } from './esmEvaluator'
 import type { EvaluatedModuleNode } from './evaluatedModules'
-import { EvaluatedModules } from './evaluatedModules'
+import { EvaluatedModules, clearEvaluatedModuleNode } from './evaluatedModules'
 import { createHMRHandlerForRunner } from './hmrHandler'
 import { hmrLogger, silentConsole } from './hmrLogger'
 import { enableSourceMapSupport } from './sourcemap/index'
@@ -161,6 +161,10 @@ export class ModuleRunner {
       await this._resetBundledDevRuntime()
     }
     const fetchedModule = await this.cachedModule(url)
+    const rolldownModuleId =
+      fetchedModule.meta && 'rolldownModuleId' in fetchedModule.meta
+        ? fetchedModule.meta.rolldownModuleId
+        : undefined
     const exportsObject = await this.cachedRequest(
       fetchedModule.url,
       fetchedModule,
@@ -171,16 +175,16 @@ export class ModuleRunner {
       await this._bundledDevHmrClient?.catchUpMissedUpdates()
     }
     if (
-      this.rolldownDevRuntime &&
-      fetchedModule.meta &&
-      'rolldownModuleId' in fetchedModule.meta &&
-      fetchedModule.meta.rolldownModuleId &&
-      this.rolldownDevRuntime.isExecuted(fetchedModule.meta.rolldownModuleId)
+      rolldownModuleId &&
+      this.rolldownDevRuntime?.isExecuted(rolldownModuleId)
     ) {
-      const loadedExports = this.rolldownDevRuntime.loadExports(
-        fetchedModule.meta.rolldownModuleId,
-      )
-      fetchedModule.exports = loadedExports
+      const loadedExports =
+        this.rolldownDevRuntime.loadExports(rolldownModuleId)
+      if (
+        this.evaluatedModules.getModuleById(fetchedModule.id) === fetchedModule
+      ) {
+        fetchedModule.exports = loadedExports
+      }
       return loadedExports
     }
     return exportsObject
@@ -192,6 +196,7 @@ export class ModuleRunner {
   public clearCache(): void {
     this.evaluatedModules.clear()
     this.payloadModuleIds.clear()
+    this.moduleHotContexts.clear()
     this.hmrClient?.clear()
   }
 
@@ -244,7 +249,6 @@ export class ModuleRunner {
   public async close(): Promise<void> {
     this.resetSourceMapSupport?.()
     this.clearCache()
-    this.moduleHotContexts.clear()
     this.rolldownDevRuntime = undefined
     this.rolldownDevRuntimeNeedsReset = false
     this.hmrClient = undefined
@@ -312,10 +316,6 @@ export class ModuleRunner {
     const meta = mod.meta!
     const moduleId = meta.id
 
-    const importee = callstack.at(-1)
-
-    if (importee) mod.importers.add(importee)
-
     // fast path: already evaluated modules can't deadlock
     if (mod.evaluated && mod.promise) {
       return this.processImport(await mod.promise, meta, metadata)
@@ -352,8 +352,12 @@ export class ModuleRunner {
       mod.evaluated = false
       return this.processImport(await promise, meta, metadata)
     } finally {
-      mod.evaluated = true
       if (debugTimer) clearTimeout(debugTimer)
+      if (this.evaluatedModules.getModuleById(mod.id) !== mod) {
+        clearEvaluatedModuleNode(mod)
+      } else {
+        mod.evaluated = true
+      }
     }
   }
 
@@ -374,7 +378,8 @@ export class ModuleRunner {
       this.debug?.('[module runner] using cached module info for', url)
     }
 
-    return cached
+    const mod = await cached
+    return mod.meta ? mod : this.cachedModule(url, importer)
   }
 
   private ensureBuiltins(): Promise<void> | undefined {
@@ -440,12 +445,9 @@ export class ModuleRunner {
     }
 
     if ('cache' in fetchedModule) {
-      if (!cachedModule || !cachedModule.meta) {
-        throw new Error(
-          `Module "${url}" was mistakenly invalidated during fetch phase.`,
-        )
-      }
-      return cachedModule
+      return cachedModule?.meta
+        ? cachedModule
+        : this.getModuleInformation(url, importer, undefined)
     }
 
     const moduleId =
@@ -481,6 +483,7 @@ export class ModuleRunner {
     // sourcemap is kept only until the runtime releases the payload.
     if (module.url.startsWith(`/${BUNDLED_DEV_HMR_PATCH_FILENAME}?`)) {
       this.evaluatedModules.removeModule(module, { retainSourceMap: true })
+      module.meta = fetchedModule
       this.payloadModuleIds.set(module.url, module.id)
     }
 
@@ -496,12 +499,14 @@ export class ModuleRunner {
     const fetchResult = mod.meta!
     const moduleId = fetchResult.id
     const callstack = [..._callstack, moduleId]
+    const importer = ('file' in fetchResult && fetchResult.file) || moduleId
 
     const request = async (dep: string, metadata?: SSRImportMetadata) => {
-      const importer = ('file' in fetchResult && fetchResult.file) || moduleId
       const depMod = await this.cachedModule(dep, importer)
-      depMod.importers.add(moduleId)
-      mod.imports.add(depMod.id)
+      if (this.evaluatedModules.getModuleById(mod.id) === mod) {
+        depMod.importers.add(moduleId)
+        mod.imports.add(depMod.id)
+      }
 
       return this.cachedRequest(dep, depMod, callstack, metadata)
     }
